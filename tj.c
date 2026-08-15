@@ -3,10 +3,14 @@
 #include <string.h>
 #include <stdint.h>
 #include <ctype.h>
+#include <math.h>
 
 #define TARGET_SAMPLE_RATE 48000
 #define TARGET_CHANNELS 2
 #define MAX_TRACKS 32
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
 typedef struct {
     char filepath[512];
@@ -85,7 +89,6 @@ void parse_track_spec(const char *str, TrackSpec *spec) {
             spec->has_at = 1;
             while (*p && !isspace(*p)) p++;
         } else {
-            // Remaining string is the file path
             while (*p && isspace(*p)) p++;
             strncpy(spec->filepath, p, sizeof(spec->filepath));
             size_t len = strlen(spec->filepath);
@@ -152,7 +155,6 @@ int16_t* load_audio_slice(TrackSpec *spec, uint32_t *out_num_samples) {
 int main(int argc, char *argv[]) {
     if (argc < 3) {
         fprintf(stderr, "Usage: %s \"<edl_string>\" <output.wav>\n", argv[0]);
-        fprintf(stderr, "Example: %s \"in10out50 input1.mp3, in5out25 at10 input2.flac\" final.wav\n", argv[0]);
         return 1;
     }
 
@@ -163,7 +165,6 @@ int main(int argc, char *argv[]) {
     TrackSpec tracks[MAX_TRACKS];
     int track_count = 0;
 
-    // Split by comma for multi-track mixing overlays
     char *token = strtok(edl_str, ",");
     while (token != NULL && track_count < MAX_TRACKS) {
         parse_track_spec(token, &tracks[track_count]);
@@ -176,7 +177,6 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // Load all tracks and determine total timeline length
     int16_t *track_buffers[MAX_TRACKS];
     uint32_t track_samples[MAX_TRACKS];
     uint32_t max_total_samples = 0;
@@ -186,7 +186,6 @@ int main(int argc, char *argv[]) {
         track_buffers[i] = load_audio_slice(&tracks[i], &track_samples[i]);
         if (!track_buffers[i]) {
             fprintf(stderr, "Failed to load/slice track: %s\n", tracks[i].filepath);
-            // Cleanup previous
             for (int j = 0; j < i; j++) free(track_buffers[j]);
             return 1;
         }
@@ -198,7 +197,6 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    // Allocate master timeline buffer
     int16_t *out_buf = calloc(max_total_samples, sizeof(int16_t));
     if (!out_buf) {
         fprintf(stderr, "Memory allocation failed for output timeline.\n");
@@ -206,8 +204,8 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // Mix tracks onto the timeline with crossfades/fades
-    uint32_t fade_samples = TARGET_SAMPLE_RATE * TARGET_CHANNELS * 0.1f; // 100ms smooth boundary fade
+    // Default studio fade duration (e.g., 50ms default or 100ms smooth taper)
+    uint32_t fade_samples = TARGET_SAMPLE_RATE * TARGET_CHANNELS * 0.05f; 
 
     for (int i = 0; i < track_count; i++) {
         uint32_t offset_samples = tracks[i].has_at ? (uint32_t)(tracks[i].at_sec * TARGET_SAMPLE_RATE * TARGET_CHANNELS) : 0;
@@ -223,14 +221,17 @@ int main(int argc, char *argv[]) {
 
             float gain = 1.0f;
             if (j < local_fade) {
-                gain = (float)j / local_fade; // Fade-in
+                // Studio-grade equal-power sine-law fade-in
+                float progress = (float)j / (float)local_fade;
+                gain = sinf(progress * (M_PI / 2.0f));
             } else if (j > num_samps - local_fade) {
-                gain = (float)(num_samps - j) / local_fade; // Fade-out
+                // Studio-grade equal-power sine-law fade-out
+                float progress = (float)(num_samps - j) / (float)local_fade;
+                gain = sinf(progress * (M_PI / 2.0f));
             }
 
             int16_t sample = (int16_t)(src[j] * gain);
 
-            // Mix with 16-bit clamping to prevent digital clipping
             int32_t mixed = out_buf[timeline_idx] + sample;
             if (mixed > 32767) mixed = 32767;
             if (mixed < -32768) mixed = -32768;
@@ -239,7 +240,6 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    // Write final output file
     if (write_wav(out_file, out_buf, max_total_samples)) {
         printf("Successfully rendered EDL -> %s (Length: %.2f seconds)\n", 
                out_file, (float)max_total_samples / (TARGET_SAMPLE_RATE * TARGET_CHANNELS));
@@ -247,7 +247,6 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "Failed to write output WAV file.\n");
     }
 
-    // Cleanup
     for (int i = 0; i < track_count; i++) {
         free(track_buffers[i]);
     }
