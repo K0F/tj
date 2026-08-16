@@ -92,3 +92,6 @@ layers on top of each other — use `v-6db` on one.
 - Key-lock uses ffmpeg's `asetrate`+`aresample` pitch chain (no tempo change)
 - Mastering output is peak-limited to -3 dBFS in-process (ffmpeg `alimiter`
   alone is not a reliable hard ceiling)
+- Analysis samples 1 min from the start; sources over 2 min are also sampled
+  from the middle and the more rhythmic window wins, so a long quiet intro
+  can't hide a pulsing set

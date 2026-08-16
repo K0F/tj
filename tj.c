@@ -190,13 +190,33 @@ static int run_capture(const char *cmd, char *out, size_t outlen) {
     return rc == 0 ? 0 : -1;
 }
 
-// Decode a file to a temp mono 44.1k WAV for analysis
-static int decode_analysis_wav(const char *file, char *wav, size_t n) {
+// Analysis windows are capped so long recordings analyze quickly. For
+// sources longer than two windows, a start window and a middle window are
+// analyzed and the more rhythmic one wins (see analyze_track).
+#define ANALYSIS_WINDOW 60
+
+// Decode a window of a file to a temp mono 44.1k WAV for analysis.
+// start_sec = 0 decodes from the beginning; >0 seeks into the file.
+static int decode_analysis_window(const char *file, char *wav, size_t n, double start_sec) {
     snprintf(wav, n, "/tmp/tj_analyze_%d.wav", (int)getpid());
     char cmd[4096];
-    snprintf(cmd, sizeof(cmd), "ffmpeg -v quiet -y -i \"%s\" -ac 1 -ar 44100 -f wav \"%s\"",
-             file, wav);
+    if (start_sec > 0)
+        snprintf(cmd, sizeof(cmd), "ffmpeg -v quiet -y -ss %.3f -i \"%s\" -map 0:a:0 -ac 1 -ar 44100 -t %d -f wav \"%s\"",
+                 start_sec, file, ANALYSIS_WINDOW, wav);
+    else
+        snprintf(cmd, sizeof(cmd), "ffmpeg -v quiet -y -i \"%s\" -map 0:a:0 -ac 1 -ar 44100 -t %d -f wav \"%s\"",
+                 file, ANALYSIS_WINDOW, wav);
     return system(cmd) == 0 ? 0 : -1;
+}
+
+// Total duration of a source in seconds via ffprobe, or -1 if unknown.
+static double source_duration_sec(const char *file) {
+    char cmd[4096];
+    char out[256] = "";
+    snprintf(cmd, sizeof(cmd), "ffprobe -v error -show_entries format=duration -of default=nk=1:nw=1 \"%s\" 2>/dev/null", file);
+    if (run_capture(cmd, out, sizeof(out)) != 0) return -1.0;
+    double d = atof(out);
+    return d > 0 ? d : -1.0;
 }
 
 // BPM via soundstretch (SoundTouch, the same library Mixxx's engine uses)
@@ -267,7 +287,9 @@ static int read_cached_tex(const char *file, Texture *t) {
     cache_path(file, "tex", path, sizeof(path));
     FILE *fp = fopen(path, "r");
     if (!fp) return 0;
-    int ok = fscanf(fp, "%f %f %f %f", &t->density, &t->pulse, &t->steady, &t->zcr) == 4;
+    char ver[8];
+    int ok = fscanf(fp, "%7s %f %f %f %f", ver, &t->density, &t->pulse, &t->steady, &t->zcr) == 5
+        && strcmp(ver, "tex2") == 0;
     fclose(fp);
     if (ok) t->rhythm = texture_score(t);
     return ok;
@@ -278,7 +300,7 @@ static void write_cached_tex(const char *file, const Texture *t) {
     cache_path(file, "tex", path, sizeof(path));
     FILE *fp = fopen(path, "w");
     if (!fp) return;
-    fprintf(fp, "%.4f %.4f %.4f %.4f\n", t->density, t->pulse, t->steady, t->zcr);
+    fprintf(fp, "tex2 %.4f %.4f %.4f %.4f\n", t->density, t->pulse, t->steady, t->zcr);
     fclose(fp);
 }
 
@@ -474,7 +496,7 @@ static int analyze_track(const char *file, float *bpm, char *key, size_t keylen,
     if (have_bpm && have_key && have_tex) return 1;
 
     char wav[512];
-    if (decode_analysis_wav(file, wav, sizeof(wav)) != 0) return 0;
+    if (decode_analysis_window(file, wav, sizeof(wav), 0.0) != 0) return 0;
 
     if (!have_bpm) {
         float b = detect_bpm(wav);
@@ -498,6 +520,16 @@ static int analyze_track(const char *file, float *bpm, char *key, size_t keylen,
     if (!have_tex) {
         Texture t;
         if (detect_texture(wav, &t)) {
+            // Long sources: also sample a middle window and keep the more
+            // rhythmic one, so a quiet intro/outro can't hide a pulsing body.
+            double dur = source_duration_sec(file);
+            if (dur > 2.0 * ANALYSIS_WINDOW) {
+                double mid = (dur - ANALYSIS_WINDOW) / 2.0;
+                if (decode_analysis_window(file, wav, sizeof(wav), mid) == 0) {
+                    Texture tmid;
+                    if (detect_texture(wav, &tmid) && tmid.density > t.density) t = tmid;
+                }
+            }
             *tex = t;
             write_cached_tex(file, &t);
             have_tex = 1;
@@ -635,13 +667,13 @@ int16_t* load_audio_slice(TrackSpec *spec, uint32_t *out_num_samples, float temp
     if (spec->has_in && spec->has_out) {
         float duration = spec->out_sec - spec->in_sec;
         if (duration < 0) duration = 0.1f;
-        snprintf(cmd, sizeof(cmd), "ffmpeg -v quiet -ss %.3f -t %.3f -i \"%s\" -af \"%s\" -f s16le -acodec pcm_s16le -ar %d -ac %d -", 
+        snprintf(cmd, sizeof(cmd), "ffmpeg -v quiet -ss %.3f -t %.3f -i \"%s\" -map 0:a:0 -af \"%s\" -f s16le -acodec pcm_s16le -ar %d -ac %d -", 
                  spec->in_sec, duration, spec->filepath, filt, TARGET_SAMPLE_RATE, TARGET_CHANNELS);
     } else if (spec->has_in) {
-        snprintf(cmd, sizeof(cmd), "ffmpeg -v quiet -ss %.3f -i \"%s\" -af \"%s\" -f s16le -acodec pcm_s16le -ar %d -ac %d -", 
+        snprintf(cmd, sizeof(cmd), "ffmpeg -v quiet -ss %.3f -i \"%s\" -map 0:a:0 -af \"%s\" -f s16le -acodec pcm_s16le -ar %d -ac %d -", 
                  spec->in_sec, spec->filepath, filt, TARGET_SAMPLE_RATE, TARGET_CHANNELS);
     } else {
-        snprintf(cmd, sizeof(cmd), "ffmpeg -v quiet -i \"%s\" -af \"%s\" -f s16le -acodec pcm_s16le -ar %d -ac %d -", 
+        snprintf(cmd, sizeof(cmd), "ffmpeg -v quiet -i \"%s\" -map 0:a:0 -af \"%s\" -f s16le -acodec pcm_s16le -ar %d -ac %d -", 
                  spec->filepath, filt, TARGET_SAMPLE_RATE, TARGET_CHANNELS);
     }
 
