@@ -7,12 +7,15 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <glob.h>
+#include <strings.h>
 
 #define TARGET_SAMPLE_RATE 48000
 #define TARGET_CHANNELS 2
 #define MAX_TRACKS 32
 #define FADE_IN_SECONDS 1.2f
 #define FADE_OUT_SECONDS 15.0f
+#define MAX_ARC 64
+typedef struct { float t; float g; } ArcPoint;
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -26,7 +29,21 @@ typedef struct {
     float at_sec;
     int has_at;
     float vol;
+    float fin_sec;
+    float fout_sec;
+    int has_fin;
+    int has_fout;
 } TrackSpec;
+
+// Texture descriptor: how rhythmic / steady / bright a source is.
+// rhythm < 0 means "unknown" (analysis failed / tools missing).
+typedef struct {
+    float density;   // onsets per second (aubioonset)
+    float pulse;     // 0..1 transient periodicity (envelope autocorrelation)
+    float steady;    // coefficient of variation of frame RMS (low = steady bed)
+    float zcr;       // mean zero-crossing rate (brightness / spectral tilt)
+    float rhythm;    // composite 0..1 rhythmicity score, or -1 if unknown
+} Texture;
 
 // Standard WAV header structure
 typedef struct {
@@ -208,11 +225,253 @@ static void detect_key(char *wav, char *key, size_t keylen) {
     }
 }
 
-// Analyze one track (BPM + key), caching results in ~/.cache/tj
-static int analyze_track(const char *file, float *bpm, char *key, size_t keylen) {
+static float clampf(float x, float lo, float hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
+// Camelot key string like "8A" -> pitch class 0..11 (C=0), or -1 if unparsable.
+// Minor (A) series: 1A=B, 2A=F#, ... ; Major (B) series: 1B=C, 2B=G, ...
+static int camelot_pitch(const char *key) {
+    if (!key || !key[0] || key[0] == '?') return -1;
+    int n = atoi(key);
+    if (n < 1 || n > 12) return -1;
+    int major = strchr(key, 'B') != NULL;
+    if (!major && !strchr(key, 'A')) return -1;
+    int p = major ? (n - 1) * 7 : 11 - (n - 1) * 5;
+    return ((p % 12) + 12) % 12;
+}
+
+static int camelot_dist(const char *a, const char *b) {
+    int pa = camelot_pitch(a), pb = camelot_pitch(b);
+    if (pa < 0 || pb < 0) return -1;
+    int d = ((pa - pb) % 12 + 12) % 12;
+    if (d > 6) d = 12 - d;
+    return d;
+}
+
+static const char *texture_label(float rhythm) {
+    if (rhythm < 0) return "n/a";
+    if (rhythm < 0.30f) return "ambient";
+    if (rhythm < 0.55f) return "motion";
+    return "pulse";
+}
+
+static float texture_score(const Texture *t) {
+    float density_n = clampf(log1pf(t->density) / log1pf(8.0f), 0.0f, 1.0f);
+    float steady_n  = clampf(t->steady / 2.0f, 0.0f, 1.0f);
+    return 0.55f * density_n + 0.30f * clampf(t->pulse, 0.0f, 1.0f) + 0.15f * steady_n;
+}
+
+static int read_cached_tex(const char *file, Texture *t) {
+    char path[1024];
+    cache_path(file, "tex", path, sizeof(path));
+    FILE *fp = fopen(path, "r");
+    if (!fp) return 0;
+    int ok = fscanf(fp, "%f %f %f %f", &t->density, &t->pulse, &t->steady, &t->zcr) == 4;
+    fclose(fp);
+    if (ok) t->rhythm = texture_score(t);
+    return ok;
+}
+
+static void write_cached_tex(const char *file, const Texture *t) {
+    char path[1024];
+    cache_path(file, "tex", path, sizeof(path));
+    FILE *fp = fopen(path, "w");
+    if (!fp) return;
+    fprintf(fp, "%.4f %.4f %.4f %.4f\n", t->density, t->pulse, t->steady, t->zcr);
+    fclose(fp);
+}
+
+// Locate the PCM data chunk in a RIFF/WAVE file (ffmpeg may write
+// LIST/INFO chunks before "data"). Returns 0 on success.
+static int wav_data_info(FILE *fp, uint32_t *rate, uint16_t *block_align,
+                         long *data_pos, uint32_t *data_size) {
+    char id[4];
+    if (fread(id, 1, 4, fp) != 4 || memcmp(id, "RIFF", 4) != 0) return -1;
+    if (fseek(fp, 4, SEEK_CUR) != 0) return -1;
+    if (fread(id, 1, 4, fp) != 4 || memcmp(id, "WAVE", 4) != 0) return -1;
+    for (;;) {
+        uint32_t sz;
+        if (fread(id, 1, 4, fp) != 4) break;
+        if (fread(&sz, 4, 1, fp) != 1) break;
+        long chunk_start = ftell(fp);
+        if (memcmp(id, "fmt ", 4) == 0) {
+            uint16_t fmt, ch;
+            if (fread(&fmt, 2, 1, fp) != 1 || fread(&ch, 2, 1, fp) != 1) break;
+            if (fread(rate, 4, 1, fp) != 1) break;
+            uint32_t byterate;
+            if (fread(&byterate, 4, 1, fp) != 1) break;
+            if (fread(block_align, 2, 1, fp) != 1) break;
+        } else if (memcmp(id, "data", 4) == 0) {
+            *data_pos = chunk_start;
+            *data_size = sz;
+            return 0;
+        }
+        if (fseek(fp, chunk_start + (long)sz + (long)(sz & 1), SEEK_SET) != 0) break;
+    }
+    return -1;
+}
+
+// Analyze rhythmic texture from a decoded mono 44.1k int16 WAV:
+// onset density (aubioonset) + a single streaming pass for envelope stats.
+static int detect_texture(const char *wav, Texture *tex) {
+    memset(tex, 0, sizeof(*tex));
+    tex->rhythm = -1.0f;
+
+    char cmd[4096];
+    char out[262144] = "";
+    snprintf(cmd, sizeof(cmd), "aubioonset \"%s\" 2>/dev/null", wav);
+    int have_onsets = run_capture(cmd, out, sizeof(out)) == 0 && out[0] != '\0';
+
+    FILE *fp = fopen(wav, "rb");
+    if (!fp) return 0;
+
+    uint32_t rate = 0;
+    uint16_t block_align = 0;
+    long data_pos = -1;
+    uint32_t data_size = 0;
+    if (wav_data_info(fp, &rate, &block_align, &data_pos, &data_size) != 0) {
+        fclose(fp);
+        return 0;
+    }
+    if (rate == 0 || block_align == 0) { fclose(fp); return 0; }
+
+    if (have_onsets) {
+        int n = 0;
+        char *p = out;
+        while (*p) {
+            while (*p && isspace((unsigned char)*p)) p++;
+            if (!*p) break;
+            n++;
+            while (*p && !isspace((unsigned char)*p)) p++;
+        }
+        float dur = (float)data_size / (float)block_align / (float)rate;
+        if (dur > 0) tex->density = (float)n / dur;
+    }
+
+    if (fseek(fp, data_pos, SEEK_SET) != 0) { fclose(fp); return 0; }
+    int16_t *s = malloc(data_size);
+    if (!s) { fclose(fp); return 0; }
+    size_t got = fread(s, 1, data_size, fp);
+    fclose(fp);
+    size_t nsamp = got / sizeof(int16_t);
+    if (nsamp < 1024) { free(s); return 0; }
+
+    const int FRAME = 1024, HOP = 512;
+    int nframes = (int)((nsamp - FRAME) / HOP) + 1;
+    float *E = malloc((size_t)nframes * sizeof(float));
+    float *Z = malloc((size_t)nframes * sizeof(float));
+    float *S = malloc((size_t)nframes * sizeof(float));
+    if (!E || !Z || !S) {
+        free(E); free(Z); free(S); free(s);
+        return 0;
+    }
+
+    double esum = 0.0;
+    for (int i = 0; i < nframes; i++) {
+        size_t off = (size_t)i * HOP;
+        double e = 0.0;
+        long zc = 0;
+        int prev = 0;
+        for (int j = 0; j < FRAME; j++) {
+            int v = s[off + j];
+            e += (double)v * v;
+            if (j > 0 && ((prev < 0) != (v < 0))) zc++;
+            prev = v;
+        }
+        float rms = (float)sqrt(e / FRAME);
+        E[i] = rms;
+        Z[i] = (float)zc / (float)FRAME;
+        esum += E[i];
+    }
+    free(s);
+
+    double mean = esum / nframes;
+    double var = 0.0;
+    for (int i = 0; i < nframes; i++) var += ((double)E[i] - mean) * ((double)E[i] - mean);
+    var /= nframes;
+    tex->steady = mean > 0 ? (float)(sqrt(var) / mean) : 0.0f;
+
+    double zsum = 0.0;
+    for (int i = 0; i < nframes; i++) zsum += Z[i];
+    tex->zcr = (float)(zsum / nframes);
+    free(Z);
+
+    // flux = rectified rise in frame energy
+    for (int i = 0; i < nframes; i++)
+        S[i] = i > 0 ? fmaxf(0.0f, E[i] - E[i - 1]) : E[0];
+    float smax = 0.0f;
+    for (int i = 0; i < nframes; i++) if (S[i] > smax) smax = S[i];
+    if (smax > 0) for (int i = 0; i < nframes; i++) S[i] /= smax;
+    free(E);
+
+    // autocorrelate the flux envelope over periods of 0.2s..2.0s
+    double smean = 0.0;
+    for (int i = 0; i < nframes; i++) smean += S[i];
+    smean /= nframes;
+    double svar = 0.0;
+    for (int i = 0; i < nframes; i++) svar += ((double)S[i] - smean) * ((double)S[i] - smean);
+    svar /= nframes;
+
+    float dt = (float)HOP / (float)rate;
+    int lag0 = (int)(0.2f / dt + 0.5f); if (lag0 < 1) lag0 = 1;
+    int lag1 = (int)(2.0f / dt + 0.5f); if (lag1 >= nframes) lag1 = nframes - 1;
+    float best = 0.0f;
+    if (svar > 1e-12 && lag1 > lag0) {
+        for (int lag = lag0; lag <= lag1; lag++) {
+            double acc = 0.0;
+            for (int i = 0; i < nframes - lag; i++)
+                acc += ((double)S[i] - smean) * ((double)S[i + lag] - smean);
+            double ac = acc / (svar * (double)(nframes - lag));
+            if (ac > best) best = (float)ac;
+        }
+    }
+    free(S);
+    tex->pulse = best;
+    tex->rhythm = texture_score(tex);
+    return 1;
+}
+
+// Hard brickwall: clip any sample beyond ±limit (peak ceiling, e.g. 0.7071
+// for -3 dBFS). ffmpeg's alimiter is unreliable as a hard limit, so we
+// guarantee the ceiling ourselves on the finished master.
+static void brickwall_limit(const char *path, float limit) {
+    FILE *fp = fopen(path, "r+b");
+    if (!fp) return;
+    uint32_t rate;
+    uint16_t block_align;
+    long data_pos;
+    uint32_t data_size;
+    if (wav_data_info(fp, &rate, &block_align, &data_pos, &data_size) != 0) {
+        fclose(fp);
+        return;
+    }
+    if (fseek(fp, data_pos, SEEK_SET) != 0) { fclose(fp); return; }
+    int16_t *s = malloc(data_size);
+    if (!s) { fclose(fp); return; }
+    size_t got = fread(s, 1, data_size, fp);
+    size_t ns = got / sizeof(int16_t);
+    int16_t lim = (int16_t)(limit * 32767.0f);
+    int clipped = 0;
+    for (size_t i = 0; i < ns; i++) {
+        if (s[i] > lim) { s[i] = lim; clipped++; }
+        else if (s[i] < -lim) { s[i] = (int16_t)(-lim); clipped++; }
+    }
+    if (clipped && fseek(fp, data_pos, SEEK_SET) == 0)
+        fwrite(s, 1, got, fp);
+    free(s);
+    fclose(fp);
+    if (clipped)
+        fprintf(stderr, "  peak-limited %d samples to %.1f dBFS\n",
+                clipped, 20.0f * log10f(limit));
+}
+
+// Analyze one track (BPM + key + texture), caching results in ~/.cache/tj
+static int analyze_track(const char *file, float *bpm, char *key, size_t keylen, Texture *tex) {
     int have_bpm = read_cached_float(file, "bpm", bpm);
     int have_key = read_cached_str(file, "key", key, keylen);
-    if (have_bpm && have_key) return 1;
+    int have_tex = read_cached_tex(file, tex);
+    if (have_bpm && have_key && have_tex) return 1;
 
     char wav[512];
     if (decode_analysis_wav(file, wav, sizeof(wav)) != 0) return 0;
@@ -236,9 +495,17 @@ static int analyze_track(const char *file, float *bpm, char *key, size_t keylen)
             snprintf(key, keylen, "?");
         }
     }
+    if (!have_tex) {
+        Texture t;
+        if (detect_texture(wav, &t)) {
+            *tex = t;
+            write_cached_tex(file, &t);
+            have_tex = 1;
+        }
+    }
 
     unlink(wav);
-    return have_bpm || have_key;
+    return have_bpm || have_key || have_tex;
 }
 
 // Next available tj_take_NNN_* take number in the current working directory
@@ -312,7 +579,15 @@ void parse_track_spec(const char *str, TrackSpec *spec) {
         while (*p && isspace(*p)) p++;
         if (!*p) break;
         
-        if (strncmp(p, "in", 2) == 0 && (isdigit(p[2]) || p[2] == '.')) {
+        if (strncmp(p, "fin", 3) == 0 && (isdigit(p[3]) || p[3] == '.')) {
+            spec->fin_sec = atof(p + 3);
+            spec->has_fin = 1;
+            while (*p && !isspace(*p)) p++;
+        } else if (strncmp(p, "fout", 4) == 0 && (isdigit(p[4]) || p[4] == '.')) {
+            spec->fout_sec = atof(p + 4);
+            spec->has_fout = 1;
+            while (*p && !isspace(*p)) p++;
+        } else if (strncmp(p, "in", 2) == 0 && (isdigit(p[2]) || p[2] == '.')) {
             spec->in_sec = atof(p + 2);
             spec->has_in = 1;
             while (*p && !isspace(*p)) p++;
@@ -340,11 +615,22 @@ void parse_track_spec(const char *str, TrackSpec *spec) {
 }
 
 // Load and slice audio on-the-fly via FFmpeg pipe, optionally time-stretched
-int16_t* load_audio_slice(TrackSpec *spec, uint32_t *out_num_samples, float tempo) {
+// and pitch-shifted (key-lock). pitch is a frequency factor: 2^(semitones/12).
+int16_t* load_audio_slice(TrackSpec *spec, uint32_t *out_num_samples, float tempo, float pitch) {
     char cmd[2048];
-    char filt[128];
+    char filt[512];
+    char tempo_filt[128];
     if (tempo <= 0.0f) tempo = 1.0f;
-    tempo_filter(filt, sizeof(filt), tempo);
+    if (pitch <= 0.0f) pitch = 1.0f;
+    tempo_filter(tempo_filt, sizeof(tempo_filt), tempo / pitch);
+    if (pitch != 1.0f) {
+        // Pitch shift without changing duration: retag the rate, resample back,
+        // then the atempo chain carries the net time-stretch factor.
+        snprintf(filt, sizeof(filt), "aresample=48000,asetrate=48000*%.6g,aresample=48000,%s",
+                 pitch, tempo_filt);
+    } else {
+        snprintf(filt, sizeof(filt), "%s", tempo_filt);
+    }
 
     if (spec->has_in && spec->has_out) {
         float duration = spec->out_sec - spec->in_sec;
@@ -394,6 +680,69 @@ int16_t* load_audio_slice(TrackSpec *spec, uint32_t *out_num_samples, float temp
     return buffer;
 }
 
+// Parse a dynamics arc: "t1:g1,t2:g2,..." (seconds -> linear gain)
+static int parse_arc(const char *s, ArcPoint *arc, int maxn) {
+    int n = 0;
+    char buf[1024];
+    strncpy(buf, s, sizeof(buf));
+    char *tok = strtok(buf, ",");
+    while (tok && n < maxn) {
+        char *colon = strchr(tok, ':');
+        if (colon) {
+            *colon = '\0';
+            arc[n].t = atof(tok);
+            arc[n].g = atof(colon + 1);
+            if (arc[n].t >= 0) n++;
+        }
+        tok = strtok(NULL, ",");
+    }
+    return n;
+}
+
+static float track_eff_duration(const TrackSpec *t, float tempo) {
+    if (t->has_in && t->has_out) {
+        float d = t->out_sec - t->in_sec;
+        if (d < 0) d = 0.1f;
+        return d / tempo;
+    }
+    return -1.0f;
+}
+
+// Print mixing-diagnostic warnings for overlapping tracks (stderr, non-fatal)
+static void warn_clashes(const TrackSpec *tracks, int n,
+                         const float *bpm, const char (*key)[32],
+                         const Texture *tex, float target, int bpm_mode) {
+    for (int i = 0; i < n; i++) {
+        float tempo_i = (bpm_mode && target > 0 && bpm[i] > 0) ? target / bpm[i] : 1.0f;
+        float di = track_eff_duration(&tracks[i], tempo_i);
+        if (di < 0) continue;
+        for (int j = i + 1; j < n; j++) {
+            float tempo_j = (bpm_mode && target > 0 && bpm[j] > 0) ? target / bpm[j] : 1.0f;
+            float dj = track_eff_duration(&tracks[j], tempo_j);
+            if (dj < 0) continue;
+            float ai = tracks[i].has_at ? tracks[i].at_sec : 0.0f;
+            float aj = tracks[j].has_at ? tracks[j].at_sec : 0.0f;
+            if (!(ai < aj + dj && aj < ai + di)) continue;
+            float toverlap = ai > aj ? ai : aj;
+            if (key[i][0] && key[j][0] && key[i][0] != '?' && key[j][0] != '?') {
+                int d = camelot_dist(key[i], key[j]);
+                if (d > 1)
+                    fprintf(stderr, "warning: tracks %d & %d overlap at t=%.1fs; keys %s vs %s (camelot dist %d)\n",
+                            i + 1, j + 1, toverlap, key[i], key[j], d);
+            }
+            if (!bpm_mode && bpm[i] > 0 && bpm[j] > 0) {
+                float r = bpm[i] > bpm[j] ? bpm[i] / bpm[j] : bpm[j] / bpm[i];
+                if (r > 1.15f)
+                    fprintf(stderr, "warning: tracks %d & %d overlap at t=%.1fs; tempos %.0f vs %.0f (x%.2f) - off-grid risk, try --bpm --snap\n",
+                            i + 1, j + 1, toverlap, bpm[i], bpm[j], r);
+            }
+            if (tex[i].rhythm > 0.55f && tex[j].rhythm > 0.55f)
+                fprintf(stderr, "warning: tracks %d & %d overlap at t=%.1fs; both pulsed (rhythmicity %.2f & %.2f) - consider v-6db on one\n",
+                        i + 1, j + 1, toverlap, tex[i].rhythm, tex[j].rhythm);
+        }
+    }
+}
+
 int main(int argc, char *argv[]) {
     if (argc >= 2 && strcmp(argv[1], "analyze") == 0) {
         if (argc < 3) {
@@ -403,14 +752,19 @@ int main(int argc, char *argv[]) {
         for (int i = 2; i < argc; i++) {
             float bpm = 0.0f;
             char key[32] = "?";
-            analyze_track(argv[i], &bpm, key, sizeof(key));
-            printf("%-64s %6.1f BPM  %s\n", argv[i], bpm, key);
+            Texture tex;
+            memset(&tex, 0, sizeof(tex));
+            tex.rhythm = -1.0f;
+            analyze_track(argv[i], &bpm, key, sizeof(key), &tex);
+            printf("%-64s %6.1f BPM  %-4s  d=%.2f/s pulse=%.2f steady=%.2f  %s\n",
+                   argv[i], bpm, key, tex.density, tex.pulse, tex.steady,
+                   texture_label(tex.rhythm));
         }
         return 0;
     }
 
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s \"<edl_string>\" [output.wav] [--bpm [<bpm>|auto]] [--snap]\n", argv[0]);
+        fprintf(stderr, "Usage: %s \"<edl_string>\" [output.wav] [--bpm [<bpm>|auto]] [--snap] [--keylock [auto|<key>]] [--fade-in <s>] [--fade-out <s>] [--arc t:g,...] [--master [pop|subtle|<graph>]]\n", argv[0]);
         return 1;
     }
 
@@ -427,6 +781,15 @@ int main(int argc, char *argv[]) {
     int fixed = 0;
     float fixed_bpm = 0.0f;
     int snap = 0;
+    int keylock = 0;
+    char keylock_target[16] = "";
+    float fade_in_default = FADE_IN_SECONDS;
+    float fade_out_default = FADE_OUT_SECONDS;
+    ArcPoint arc[MAX_ARC];
+    int narc = 0;
+    int master_mode = 0;
+    char master_graph[4096] = "";
+
     for (int i = auto_name ? 2 : 3; i < argc; i++) {
         if (strcmp(argv[i], "--bpm") == 0) {
             bpm_mode = 1;
@@ -440,6 +803,56 @@ int main(int argc, char *argv[]) {
             fixed = fixed_bpm > 0;
         } else if (strcmp(argv[i], "--snap") == 0) {
             snap = 1;
+        } else if (strcmp(argv[i], "--keylock") == 0) {
+            keylock = 1;
+            if (i + 1 < argc && argv[i + 1][0]
+                && (isalpha((unsigned char)argv[i + 1][0]) || isdigit((unsigned char)argv[i + 1][0]))) {
+                strncpy(keylock_target, argv[++i], sizeof(keylock_target) - 1);
+            }
+        } else if (strncmp(argv[i], "--keylock=", 10) == 0) {
+            keylock = 1;
+            strncpy(keylock_target, argv[i] + 10, sizeof(keylock_target) - 1);
+        } else if (strcmp(argv[i], "--fade-in") == 0 && i + 1 < argc) {
+            fade_in_default = atof(argv[++i]);
+        } else if (strncmp(argv[i], "--fade-in=", 10) == 0) {
+            fade_in_default = atof(argv[i] + 10);
+        } else if (strcmp(argv[i], "--fade-out") == 0 && i + 1 < argc) {
+            fade_out_default = atof(argv[++i]);
+        } else if (strncmp(argv[i], "--fade-out=", 11) == 0) {
+            fade_out_default = atof(argv[i] + 11);
+        } else if (strcmp(argv[i], "--arc") == 0 && i + 1 < argc) {
+            narc = parse_arc(argv[++i], arc, MAX_ARC);
+        } else if (strncmp(argv[i], "--arc=", 6) == 0) {
+            narc = parse_arc(argv[i] + 6, arc, MAX_ARC);
+        } else if (strcmp(argv[i], "--master") == 0) {
+            master_mode = 1;
+            snprintf(master_graph, sizeof(master_graph),
+                     "acompressor=threshold=-18dB:ratio=3:attack=20:release=250:makeup=1,"
+                     "stereotools=base=0.2,alimiter=limit=0.7071");
+            if (i + 1 < argc && argv[i + 1][0]) {
+                if (strcmp(argv[i + 1], "pop") == 0) {
+                    i++;
+                } else if (strcmp(argv[i + 1], "subtle") == 0) {
+                    i++;
+                    snprintf(master_graph, sizeof(master_graph),
+                             "acompressor=threshold=-12dB:ratio=2:attack=30:release=300,alimiter=limit=0.7071");
+                } else if (strchr(argv[i + 1], '=') || strchr(argv[i + 1], ',')) {
+                    snprintf(master_graph, sizeof(master_graph), "%s", argv[++i]);
+                }
+            }
+        } else if (strncmp(argv[i], "--master=", 9) == 0) {
+            master_mode = 1;
+            const char *arg = argv[i] + 9;
+            if (strcmp(arg, "pop") == 0) {
+                snprintf(master_graph, sizeof(master_graph),
+                         "acompressor=threshold=-18dB:ratio=3:attack=20:release=250:makeup=1,"
+                         "stereotools=base=0.2,alimiter=limit=0.7071");
+            } else if (strcmp(arg, "subtle") == 0) {
+                snprintf(master_graph, sizeof(master_graph),
+                         "acompressor=threshold=-12dB:ratio=2:attack=30:release=300,alimiter=limit=0.7071");
+            } else {
+                snprintf(master_graph, sizeof(master_graph), "%s", arg);
+            }
         }
     }
 
@@ -460,13 +873,22 @@ int main(int argc, char *argv[]) {
 
     float track_bpm[MAX_TRACKS] = {0};
     char track_key[MAX_TRACKS][32] = {{0}};
+    Texture track_tex[MAX_TRACKS];
+    for (int i = 0; i < MAX_TRACKS; i++) {
+        memset(&track_tex[i], 0, sizeof(Texture));
+        track_tex[i].rhythm = -1.0f;
+    }
     float target = 0.0f;
+
+    // Analyze all tracks (cached) — needed for key-lock, clash warnings, and tempo target
+    for (int i = 0; i < track_count; i++) {
+        analyze_track(tracks[i].filepath, &track_bpm[i], track_key[i], sizeof(track_key[i]), &track_tex[i]);
+    }
 
     if (bpm_mode) {
         float valid[MAX_TRACKS];
         int nvalid = 0;
         for (int i = 0; i < track_count; i++) {
-            analyze_track(tracks[i].filepath, &track_bpm[i], track_key[i], sizeof(track_key[i]));
             if (track_bpm[i] > 0 && nvalid < MAX_TRACKS) valid[nvalid++] = track_bpm[i];
         }
         if (fixed) {
@@ -481,6 +903,47 @@ int main(int argc, char *argv[]) {
             fprintf(stderr, "Warning: no BPM detected; mixing without tempo matching.\n");
         }
     }
+
+    // Key-lock: transpose every track to a shared key (opt-in)
+    float pitch[MAX_TRACKS];
+    for (int i = 0; i < track_count; i++) pitch[i] = 1.0f;
+    char target_key[16] = "";
+    if (keylock) {
+        if (keylock_target[0] && strcasecmp(keylock_target, "auto") != 0) {
+            strncpy(target_key, keylock_target, sizeof(target_key) - 1);
+        } else {
+            int best = -1, bestc = 0;
+            for (int i = 0; i < track_count; i++) {
+                if (!track_key[i][0] || track_key[i][0] == '?') continue;
+                int c = 0;
+                for (int j = 0; j < track_count; j++)
+                    if (track_key[j][0] && strcmp(track_key[i], track_key[j]) == 0) c++;
+                if (c > bestc) { bestc = c; best = i; }
+            }
+            if (best >= 0) strncpy(target_key, track_key[best], sizeof(target_key) - 1);
+        }
+        if (!target_key[0]) {
+            fprintf(stderr, "Warning: --keylock requested but no usable keys detected.\n");
+        } else {
+            int tp = camelot_pitch(target_key);
+            if (tp >= 0) {
+                printf("Key-lock target: %s\n", target_key);
+                for (int i = 0; i < track_count; i++) {
+                    int sp = camelot_pitch(track_key[i]);
+                    if (sp < 0) continue;
+                    if (sp != tp) {
+                        int delta = ((tp - sp) % 12 + 12) % 12;
+                        if (delta > 6) delta -= 12;
+                        pitch[i] = powf(2.0f, (float)delta / 12.0f);
+                        printf("  transpose %s: %s -> %s (%+d st)\n", tracks[i].filepath,
+                               track_key[i], target_key, delta);
+                    }
+                }
+            }
+        }
+    }
+
+    warn_clashes(tracks, track_count, track_bpm, track_key, track_tex, target, bpm_mode);
 
     int16_t *track_buffers[MAX_TRACKS];
     uint32_t track_samples[MAX_TRACKS];
@@ -510,7 +973,9 @@ int main(int argc, char *argv[]) {
         } else {
             printf("Processing [%d/%d]: %s\n", i + 1, track_count, tracks[i].filepath);
         }
-        track_buffers[i] = load_audio_slice(&tracks[i], &track_samples[i], tempo);
+        if (pitch[i] != 1.0f)
+            printf("  pitch x%.4f (key-lock)\n", pitch[i]);
+        track_buffers[i] = load_audio_slice(&tracks[i], &track_samples[i], tempo, pitch[i]);
         if (!track_buffers[i]) {
             fprintf(stderr, "Failed to load/slice track: %s\n", tracks[i].filepath);
             for (int j = 0; j < i; j++) free(track_buffers[j]);
@@ -531,8 +996,8 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    uint32_t fade_in_samples = (uint32_t)(TARGET_SAMPLE_RATE * TARGET_CHANNELS * FADE_IN_SECONDS);
-    uint32_t fade_out_samples = (uint32_t)(TARGET_SAMPLE_RATE * TARGET_CHANNELS * FADE_OUT_SECONDS);
+    uint32_t fade_in_samples = (uint32_t)(TARGET_SAMPLE_RATE * TARGET_CHANNELS * fade_in_default);
+    uint32_t fade_out_samples = (uint32_t)(TARGET_SAMPLE_RATE * TARGET_CHANNELS * fade_out_default);
 
     for (int i = 0; i < track_count; i++) {
         uint32_t offset_samples = tracks[i].has_at ? (uint32_t)(tracks[i].at_sec * TARGET_SAMPLE_RATE * TARGET_CHANNELS) : 0;
@@ -540,8 +1005,12 @@ int main(int argc, char *argv[]) {
         int16_t *src = track_buffers[i];
         float vol = tracks[i].vol;
 
-        uint32_t fin = fade_in_samples;
-        uint32_t fout = fade_out_samples;
+        uint32_t fin = tracks[i].has_fin
+            ? (uint32_t)(tracks[i].fin_sec * TARGET_SAMPLE_RATE * TARGET_CHANNELS)
+            : fade_in_samples;
+        uint32_t fout = tracks[i].has_fout
+            ? (uint32_t)(tracks[i].fout_sec * TARGET_SAMPLE_RATE * TARGET_CHANNELS)
+            : fade_out_samples;
         if (fin > num_samps / 2) fin = num_samps / 2;
         if (fout > num_samps / 2) fout = num_samps / 2;
 
@@ -561,6 +1030,25 @@ int main(int argc, char *argv[]) {
             }
 
             out_buf[timeline_idx] += (float)src[j] * gain * vol;
+        }
+    }
+
+    // Master dynamics arc: time -> gain automation over the whole timeline
+    if (narc > 0) {
+        int seg = 0;
+        for (uint32_t i = 0; i + 1 < max_total_samples; i += TARGET_CHANNELS) {
+            float t = (float)(i / TARGET_CHANNELS) / TARGET_SAMPLE_RATE;
+            while (seg + 1 < narc && t > arc[seg + 1].t) seg++;
+            float g;
+            if (t <= arc[0].t) g = arc[0].g;
+            else if (seg + 1 >= narc) g = arc[narc - 1].g;
+            else {
+                float span = arc[seg + 1].t - arc[seg].t;
+                float f = span > 0 ? (t - arc[seg].t) / span : 0.0f;
+                g = arc[seg].g + f * (arc[seg + 1].g - arc[seg].g);
+            }
+            out_buf[i] *= g;
+            out_buf[i + 1] *= g;
         }
     }
 
@@ -591,6 +1079,24 @@ int main(int argc, char *argv[]) {
                out_file, (float)max_total_samples / (TARGET_SAMPLE_RATE * TARGET_CHANNELS), edl_path);
     } else {
         fprintf(stderr, "Failed to write output WAV file.\n");
+    }
+
+    if (master_mode && master_graph[0]) {
+        char master_out[1024];
+        snprintf(master_out, sizeof(master_out), "%s", out_file);
+        size_t l = strlen(master_out);
+        if (l > 4 && strcmp(master_out + l - 4, ".wav") == 0)
+            snprintf(master_out + l - 4, sizeof(master_out) - (l - 4), "_master.wav");
+        else
+            snprintf(master_out + l, sizeof(master_out) - l, "_master.wav");
+        char cmd[8192];
+        snprintf(cmd, sizeof(cmd), "ffmpeg -v warning -y -i \"%s\" -af \"%s\" -c:a pcm_s16le \"%s\"",
+                 out_file, master_graph, master_out);
+        if (system(cmd) == 0) {
+            printf("Mastered -> %s\n", master_out);
+            brickwall_limit(master_out, 0.7071f);
+        } else
+            fprintf(stderr, "Mastering failed (check the filter graph): %s\n", master_graph);
     }
 
     for (int i = 0; i < track_count; i++) {
