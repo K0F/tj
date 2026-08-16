@@ -731,28 +731,30 @@ static int parse_arc(const char *s, ArcPoint *arc, int maxn) {
     return n;
 }
 
-static float track_eff_duration(const TrackSpec *t, float tempo) {
+static float track_raw_duration(const TrackSpec *t) {
     if (t->has_in && t->has_out) {
         float d = t->out_sec - t->in_sec;
-        if (d < 0) d = 0.1f;
-        return d / tempo;
+        return d < 0 ? 0.1f : d;
     }
-    return -1.0f;
+    double sd = source_duration_sec(t->filepath);
+    if (sd <= 0) return -1.0f;
+    float d = (float)sd - (t->has_in ? t->in_sec : 0.0f);
+    if (t->has_out && t->out_sec < d) d = t->out_sec;
+    return d;
 }
 
 // Print mixing-diagnostic warnings for overlapping tracks (stderr, non-fatal)
 static void warn_clashes(const TrackSpec *tracks, int n,
                          const float *bpm, const char (*key)[32],
-                         const Texture *tex, float target, int bpm_mode,
-                         int keylock) {
+                         const Texture *tex, const float *dur, float target,
+                         int bpm_mode, int keylock) {
     for (int i = 0; i < n; i++) {
         float tempo_i = (bpm_mode && target > 0 && bpm[i] > 0) ? target / bpm[i] : 1.0f;
-        float di = track_eff_duration(&tracks[i], tempo_i);
+        float di = dur[i] < 0 ? -1.0f : dur[i] / tempo_i;
         if (di < 0) continue;
         for (int j = i + 1; j < n; j++) {
             float tempo_j = (bpm_mode && target > 0 && bpm[j] > 0) ? target / bpm[j] : 1.0f;
-            float dj = track_eff_duration(&tracks[j], tempo_j);
-            if (dj < 0) continue;
+            float dj = dur[j] < 0 ? -1.0f : dur[j] / tempo_j;
             float ai = tracks[i].has_at ? tracks[i].at_sec : 0.0f;
             float aj = tracks[j].has_at ? tracks[j].at_sec : 0.0f;
             if (!(ai < aj + dj && aj < ai + di)) continue;
@@ -773,6 +775,30 @@ static void warn_clashes(const TrackSpec *tracks, int n,
                 fprintf(stderr, "warning: tracks %d & %d overlap at t=%.1fs; both pulsed (rhythmicity %.2f & %.2f) - consider v-6db on one\n",
                         i + 1, j + 1, toverlap, tex[i].rhythm, tex[j].rhythm);
         }
+    }
+    // Auto-bed: motion/pulse layers with no ambient bed beneath them. The
+    // build-up model wants a bed underneath rhythmic layers, so flag any
+    // rhythmic track that never overlaps an ambient one.
+    for (int i = 0; i < n; i++) {
+        float ti = tex[i].rhythm;
+        if (ti < 0.30f) continue;   // ambient or unknown: no bed needed
+        float tempo_i = (bpm_mode && target > 0 && bpm[i] > 0) ? target / bpm[i] : 1.0f;
+        float di = dur[i] < 0 ? -1.0f : dur[i] / tempo_i;
+        if (di < 0) continue;
+        float ai = tracks[i].has_at ? tracks[i].at_sec : 0.0f;
+        int has_bed = 0;
+        for (int j = 0; j < n && !has_bed; j++) {
+            if (tex[j].rhythm >= 0.0f && tex[j].rhythm < 0.30f) {
+                float tempo_j = (bpm_mode && target > 0 && bpm[j] > 0) ? target / bpm[j] : 1.0f;
+                float dj = dur[j] < 0 ? -1.0f : dur[j] / tempo_j;
+                if (dj < 0) continue;
+                float aj = tracks[j].has_at ? tracks[j].at_sec : 0.0f;
+                if (ai < aj + dj && aj < ai + di) has_bed = 1;
+            }
+        }
+        if (!has_bed)
+            fprintf(stderr, "warning: track %d (%s, rhythmicity %.2f) has no ambient bed under it at t=%.1fs - layer an ambient bed beneath for a build-up\n",
+                    i + 1, texture_label(ti), ti, ai);
     }
 }
 
@@ -914,8 +940,10 @@ int main(int argc, char *argv[]) {
     float target = 0.0f;
 
     // Analyze all tracks (cached) — needed for key-lock, clash warnings, and tempo target
+    float track_dur[MAX_TRACKS];
     for (int i = 0; i < track_count; i++) {
         analyze_track(tracks[i].filepath, &track_bpm[i], track_key[i], sizeof(track_key[i]), &track_tex[i]);
+        track_dur[i] = track_raw_duration(&tracks[i]);
     }
 
     if (bpm_mode) {
@@ -976,7 +1004,7 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    warn_clashes(tracks, track_count, track_bpm, track_key, track_tex, target, bpm_mode, keylock);
+    warn_clashes(tracks, track_count, track_bpm, track_key, track_tex, track_dur, target, bpm_mode, keylock);
 
     int16_t *track_buffers[MAX_TRACKS];
     uint32_t track_samples[MAX_TRACKS];

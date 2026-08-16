@@ -71,8 +71,9 @@ label:
 - `pulse` — steady beat/kick (good rhythmic top layer)
 
 When rendering, `tj` warns about clashes between overlapping tracks:
-distant Camelot keys, tempo mismatch (unless beat-matching), and two pulsed
-layers on top of each other — use `v-6db` on one.
+distant Camelot keys, tempo mismatch (unless beat-matching), two pulsed
+layers on top of each other — use `v-6db` on one — and any motion/pulse
+layer with no ambient bed beneath it (layer one for a build-up).
 
 ### Example
 
