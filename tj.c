@@ -711,7 +711,8 @@ static float track_eff_duration(const TrackSpec *t, float tempo) {
 // Print mixing-diagnostic warnings for overlapping tracks (stderr, non-fatal)
 static void warn_clashes(const TrackSpec *tracks, int n,
                          const float *bpm, const char (*key)[32],
-                         const Texture *tex, float target, int bpm_mode) {
+                         const Texture *tex, float target, int bpm_mode,
+                         int keylock) {
     for (int i = 0; i < n; i++) {
         float tempo_i = (bpm_mode && target > 0 && bpm[i] > 0) ? target / bpm[i] : 1.0f;
         float di = track_eff_duration(&tracks[i], tempo_i);
@@ -724,7 +725,7 @@ static void warn_clashes(const TrackSpec *tracks, int n,
             float aj = tracks[j].has_at ? tracks[j].at_sec : 0.0f;
             if (!(ai < aj + dj && aj < ai + di)) continue;
             float toverlap = ai > aj ? ai : aj;
-            if (key[i][0] && key[j][0] && key[i][0] != '?' && key[j][0] != '?') {
+            if (!keylock && key[i][0] && key[j][0] && key[i][0] != '?' && key[j][0] != '?') {
                 int d = camelot_dist(key[i], key[j]);
                 if (d > 1)
                     fprintf(stderr, "warning: tracks %d & %d overlap at t=%.1fs; keys %s vs %s (camelot dist %d)\n",
@@ -943,7 +944,7 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    warn_clashes(tracks, track_count, track_bpm, track_key, track_tex, target, bpm_mode);
+    warn_clashes(tracks, track_count, track_bpm, track_key, track_tex, target, bpm_mode, keylock);
 
     int16_t *track_buffers[MAX_TRACKS];
     uint32_t track_samples[MAX_TRACKS];
