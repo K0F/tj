@@ -1,3 +1,14 @@
+# Rendered audio and analysis artifacts
 *.wav
+*.flac
+*.mp3
+*.edl
+
+# Built binary
 tj
+
+# Recordings source tree (external mount)
 livecoding
+
+# Session transcripts
+session-ses_*.md
