@@ -822,6 +822,20 @@ int main(int argc, char *argv[]) {
         return 0;
     }
 
+    if (argc >= 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
+        fprintf(stderr, "Usage: %s \"<edl>\" [output.wav] [options]\n\n"
+                "  --bpm [<bpm>|auto]    tempo-match tracks to a target BPM (or median)\n"
+                "  --snap                snap in/out/at to the beat grid\n"
+                "  --keylock [<key>]     pitch-shift all tracks to a shared Camelot key\n"
+                "  --fade-in <sec>       fade-in duration (default 1.2s)\n"
+                "  --fade-out <sec>      fade-out duration (default 15s)\n"
+                "  --arc <t:g,...>       master volume automation arc\n"
+                "  --master [pop|subtle] apply mastering chain (compressor + limiter)\n"
+                "  analyze <file>...     analyze BPM/key/texture of audio files\n",
+                argv[0]);
+        return 0;
+    }
+
     if (argc < 2) {
         fprintf(stderr, "Usage: %s \"<edl_string>\" [output.wav] [--bpm [<bpm>|auto]] [--snap] [--keylock [auto|<key>]] [--fade-in <s>] [--fade-out <s>] [--arc t:g,...] [--master [pop|subtle|<graph>]]\n", argv[0]);
         return 1;

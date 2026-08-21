@@ -17,7 +17,6 @@ make
 # --arc breathes the arrangement, --master finishes it.
 
 ./tj "in0 out330 at0 fin10 fout15 livecoding/formant_perlin_tone.flac, \
-in0 out242 at8 fin12 fout10 livecoding/perlin.flac, \
 in0 out105 at45 fin6 livecoding/gold_engine.flac, \
 in0 out90 at60 fin4 fout6 v-6 livecoding/kick_his_deep_saw.flac, \
 in0 out45 at165 fin5 fout5 v-6 livecoding/abstractions_piano_beat.flac, \
