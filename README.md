@@ -57,3 +57,22 @@ underneath it.
 ## Requirements
 
 `gcc`, `ffmpeg`, `soundstretch`, `keyfinder-cli`, `aubioonset`.
+
+All are optional except `gcc` (build) and `ffmpeg` (decode/slice). Missing
+analyzers degrade gracefully: BPM, key, and texture are simply reported as
+unknown and the mixed output is still correct.
+
+## Termux (Android)
+
+Build and run this inside Termux:
+
+```sh
+pkg install clang make ffmpeg soundtouch aubio
+make
+```
+
+Termux provides `soundstretch` (from `soundtouch`) and `aubioonset` (from
+`aubio`); there is no `keyfinder-cli` package, so key detection reports `?`
+and `--keylock` mode is unavailable — BPM matching and texture analysis still
+work. Everything else (slicing, mixing, `--master`) is identical to desktop
+Linux.
