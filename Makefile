@@ -1,4 +1,12 @@
-.PHONY: tj.c
+CC ?= cc
+CFLAGS ?= -O3
 
-tj.c:
-	gcc tj.c -O3 -o tj -lm
+all: tj
+
+tj: tj.c
+	$(CC) tj.c $(CFLAGS) -o tj -lm
+
+clean:
+	rm -f tj
+
+.PHONY: all clean
