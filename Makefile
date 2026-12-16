@@ -3,7 +3,7 @@ CFLAGS ?= -O3
 
 all: tj
 
-tj: tj.c
+tj: tj.c sc_render.h
 	$(CC) tj.c $(CFLAGS) -o tj -lm
 
 clean:

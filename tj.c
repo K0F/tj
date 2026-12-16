@@ -1,17 +1,21 @@
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <ctype.h>
+#include <limits.h>
 #include <math.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <glob.h>
 #include <strings.h>
+#include "sc_render.h"
 
 #define TARGET_SAMPLE_RATE 48000
 #define TARGET_CHANNELS 2
-#define MAX_TRACKS 32
+#define MAX_TRACKS 128
 #define FADE_IN_SECONDS 1.2f
 #define FADE_OUT_SECONDS 15.0f
 #define MAX_ARC 64
@@ -802,6 +806,116 @@ static void warn_clashes(const TrackSpec *tracks, int n,
     }
 }
 
+static void tj_sh_quote(char *dst, size_t cap, const char *s) {
+    size_t o = 0;
+    if (o + 1 < cap) dst[o++] = '\'';
+    for (const char *p = s; *p && o + 5 < cap; p++) {
+        if (*p == '\'') {
+            memcpy(dst + o, "'\\''", 4);
+            o += 4;
+        } else {
+            dst[o++] = *p;
+        }
+    }
+    if (o + 1 < cap) dst[o++] = '\'';
+    dst[o] = '\0';
+}
+
+static void tj_resolve_abs(const char *cand, char *dst, size_t cap) {
+    if (cap == 0) return;
+    char resolved[PATH_MAX];
+    const char *src = realpath(cand, resolved) ? resolved : cand;
+    snprintf(dst, cap, "%.*s", (int)(cap - 1), src);
+}
+
+static void tj_resolve_waveform(char *dst, size_t cap) {
+    const char *env = getenv("TJ_WAVEFORM");
+    if (env && env[0] && access(env, X_OK) == 0) { tj_resolve_abs(env, dst, cap); return; }
+    const char *home = getenv("HOME");
+    if (home) {
+        char cand[PATH_MAX];
+        snprintf(cand, sizeof(cand), "%s/bin/waveform", home);
+        if (access(cand, X_OK) == 0) { tj_resolve_abs(cand, dst, cap); return; }
+        snprintf(cand, sizeof(cand), "%s/src/gram/waveform/waveform", home);
+        if (access(cand, X_OK) == 0) { tj_resolve_abs(cand, dst, cap); return; }
+    }
+    if (access("/mnt/ssd/src/waveform/waveform", X_OK) == 0) {
+        tj_resolve_abs("/mnt/ssd/src/waveform/waveform", dst, cap);
+        return;
+    }
+    if (access("../waveform/waveform", X_OK) == 0) { tj_resolve_abs("../waveform/waveform", dst, cap); return; }
+    snprintf(dst, cap, "waveform");
+}
+
+static void tj_make_waveform_path(const char *audio_path, char *dst, size_t cap) {
+    char base[1024];
+    snprintf(base, sizeof(base), "%s", audio_path);
+    size_t l = strlen(base);
+    if (l > 4 && (strcasecmp(base + l - 4, ".wav") == 0 || strcasecmp(base + l - 4, ".mp3") == 0))
+        base[l - 4] = '\0';
+    else if (l > 5 && strcasecmp(base + l - 5, ".flac") == 0)
+        base[l - 5] = '\0';
+    l = strlen(base);
+    if (l > 7 && strcmp(base + l - 7, "_master") == 0) base[l - 7] = '\0';
+    else if (l > 4 && strcmp(base + l - 4, "_mix") == 0) base[l - 4] = '\0';
+    snprintf(dst, cap, "%s_waveform.mp4", base);
+}
+
+static int tj_render_waveform(const char *audio_in, const char *out_mp4) {
+    if (!audio_in || access(audio_in, R_OK) != 0) {
+        fprintf(stderr, "tj: waveform render cannot read '%s'\n", audio_in ? audio_in : "(null)");
+        return 1;
+    }
+    char wfbin[1024], qbin[1200], qin[1200], qout[1200];
+    tj_resolve_waveform(wfbin, sizeof(wfbin));
+    tj_sh_quote(qbin, sizeof(qbin), wfbin);
+    tj_sh_quote(qin, sizeof(qin), audio_in);
+    tj_sh_quote(qout, sizeof(qout), out_mp4);
+
+    char cmd[6144];
+    printf("=== streaming synthetic waveform video (1920x1080@25 pipe -> %s) ===\n", out_mp4);
+    fflush(stdout);
+    snprintf(cmd, sizeof(cmd),
+             "ffmpeg -nostdin -v error -i %s -ar 48000 -ac 2 -f s32le - "
+             "| %s --raw2 - "
+             "| ffmpeg -v error -y "
+             "-f rawvideo -pix_fmt gray -s 1920x2 -r 25 -i - -i %s "
+             "-vf 'scale=1920:1080:flags=neighbor,format=yuv420p' "
+             "-c:v libx264 -preset ultrafast -crf 24 "
+             "-x264-params 'keyint=1:scenecut=0:bframes=0:no-deblock=1:aq-mode=0:no-mbtree=1:rc-lookahead=0' "
+             "-c:a aac -b:a 192k -shortest -movflags +faststart %s",
+             qin, qbin, qin, qout);
+    int rc = system(cmd);
+    struct stat st_out;
+    if (rc != 0 || stat(out_mp4, &st_out) != 0 || st_out.st_size < 1024) {
+        fprintf(stderr, "tj: waveform render failed (check %s)\n", wfbin);
+        return 1;
+    }
+    printf("Waveform video -> %s\n", out_mp4);
+    return 0;
+}
+
+static double tj_parse_dur(const char *s) {
+    if (!s || !*s) return 0.0;
+    double total = 0.0;
+    const char *p = s;
+    int any = 0;
+    while (*p) {
+        char *end = NULL;
+        double v = strtod(p, &end);
+        if (end == p) return -1.0;
+        any = 1;
+        p = end;
+        if (*p == 'h' || *p == 'H') { total += v * 3600.0; p++; }
+        else if (strncmp(p, "min", 3) == 0) { total += v * 60.0; p += 3; }
+        else if (*p == 'm' || *p == 'M') { total += v * 60.0; p++; }
+        else if (*p == 's' || *p == 'S') { total += v; p++; }
+        else if (*p == '\0') { total += v; }
+        else return -1.0;
+    }
+    return any ? total : -1.0;
+}
+
 int main(int argc, char *argv[]) {
     if (argc >= 2 && strcmp(argv[1], "analyze") == 0) {
         if (argc < 3) {
@@ -822,27 +936,160 @@ int main(int argc, char *argv[]) {
         return 0;
     }
 
+    if (argc >= 2 && (strcmp(argv[1], "--waveform-only") == 0 || strcmp(argv[1], "waveform") == 0)) {
+        if (argc < 3) {
+            fprintf(stderr, "Usage: %s --waveform-only <audio.wav|flac|mp3> [out.mp4]\n", argv[0]);
+            return 1;
+        }
+        char out_mp4[1100];
+        if (argc >= 4) snprintf(out_mp4, sizeof(out_mp4), "%s", argv[3]);
+        else tj_make_waveform_path(argv[2], out_mp4, sizeof(out_mp4));
+        return tj_render_waveform(argv[2], out_mp4);
+    }
+
     if (argc >= 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
-        fprintf(stderr, "Usage: %s \"<edl>\" [output.wav] [options]\n\n"
-                "  --bpm [<bpm>|auto]    tempo-match tracks to a target BPM (or median)\n"
-                "  --snap                snap in/out/at to the beat grid\n"
-                "  --keylock [<key>]     pitch-shift all tracks to a shared Camelot key\n"
-                "  --fade-in <sec>       fade-in duration (default 1.2s)\n"
-                "  --fade-out <sec>      fade-out duration (default 15s)\n"
-                "  --arc <t:g,...>       master volume automation arc\n"
-                "  --master [pop|subtle] apply mastering chain (compressor + limiter)\n"
-                "  analyze <file>...     analyze BPM/key/texture of audio files\n",
-                argv[0]);
+        fprintf(stderr, "Usage:\n"
+                "  %s \"<edl>\" [output.wav] [options]\n"
+                "  %s --scsynth [output_prefix|output.wav] [sc options] [-AV]\n"
+                "  %s --waveform-only <audio> [out.mp4]\n"
+                "  %s analyze <file>...\n\n"
+                "EDL mix options:\n"
+                "  --bpm [<bpm>|auto]       tempo-match tracks to a target BPM (or median)\n"
+                "  --snap                   snap in/out/at to the beat grid\n"
+                "  --keylock [<key>]        pitch-shift all tracks to a shared Camelot key\n"
+                "  --fade-in <sec>          fade-in duration (default 1.2s, --long 8s)\n"
+                "  --fade-out <sec>         fade-out duration (default 15s, --long 24s)\n"
+                "  --long                   longer default transitions (8s in / 24s out)\n"
+                "  --arc <t:g,...>          master volume automation arc\n"
+                "  --master [pop|subtle|space|<graph>]\n"
+                "                           mastering pass (space = glue compression + reverb)\n"
+                "  -AV, --waveform          add FullHD loudness-modulated waveform video (.mp4)\n"
+                "  -A, --audio-only         audio only (disables -AV waveform video)\n\n"
+                "SuperCollider NRT options (--scsynth):\n"
+                "  --scsynth                synthesize 3-12 layered synths via scsynth -N\n"
+                "                           with Glue Compander -> Shared FreeVerb2 master\n"
+                "  --sc-style <style>       day | storm | drift | pulse | rupture (default day)\n"
+                "  --sc-arc <arc>           arch | surge | plateau | waves | fracture\n"
+                "  --sc-len <dur>           duration: 60, 90s, 15m, 60m, 1h (default 600s)\n"
+                "  --sc-seed <N>            deterministic RNG seed\n"
+                "  --sc-dense <1..6>        layer density bias (3..12 voices, default 3)\n"
+                "  --sc-bpm <BPM>           override master BPM\n"
+                "  --sc-palette <1..32>     curated sketch count ([0]=leitmotiv)\n"
+                "  --sc-dir <DIR>           scsynth.wasm repo path (default ~/src/scsynth.wasm)\n"
+                "  --sc-author <A>          all | kof | alex | joach\n"
+                "  --sc-files <CSV>         comma-separated predefined synthdef IDs/paths\n"
+                "  --sc-list <FILE>         newline-separated predefined synthdef list\n"
+                "  -n, --dry-run            write _sc.edl only, no audio render\n",
+                argv[0], argv[0], argv[0], argv[0]);
         return 0;
     }
 
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s \"<edl_string>\" [output.wav] [--bpm [<bpm>|auto]] [--snap] [--keylock [auto|<key>]] [--fade-in <s>] [--fade-out <s>] [--arc t:g,...] [--master [pop|subtle|<graph>]]\n", argv[0]);
+        fprintf(stderr, "Usage: %s \"<edl_string>\" [output.wav] [options] | %s --scsynth [options]\n", argv[0], argv[0]);
         return 1;
     }
 
-    char edl_str[2048];
-    strncpy(edl_str, argv[1], sizeof(edl_str));
+    /* Detect --scsynth / scsynth standalone synthesis mode anywhere in argv */
+    int scsynth_mode = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--scsynth") == 0 || (i == 1 && strcmp(argv[i], "scsynth") == 0) ||
+            strcmp(argv[i], "--sc-arc") == 0 || strcmp(argv[i], "--sc-style") == 0 ||
+            strcmp(argv[i], "--sc-files") == 0 || strcmp(argv[i], "--sc-list") == 0) {
+            scsynth_mode = 1;
+            break;
+        }
+    }
+
+    if (scsynth_mode) {
+        const char *sc_style = "day";
+        const char *sc_arc = NULL;
+        const char *sc_dir = NULL;
+        const char *sc_author = "all";
+        const char *sc_files = NULL;
+        const char *sc_list = NULL;
+        const char *out_arg = NULL;
+        double sc_len = 600.0;
+        double sc_bpm = 0.0;
+        int sc_dense = 3;
+        int sc_palette = 0;
+        int dry_run = 0;
+        int do_waveform = 0;
+        uint64_t sc_seed = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 16);
+
+        for (int i = 1; i < argc; i++) {
+            const char *a = argv[i];
+            if (strcmp(a, "--scsynth") == 0 || (i == 1 && strcmp(a, "scsynth") == 0)) {
+                continue;
+            } else if (strcmp(a, "--sc-style") == 0 && i + 1 < argc) {
+                sc_style = argv[++i];
+            } else if (strncmp(a, "--sc-style=", 11) == 0) {
+                sc_style = a + 11;
+            } else if (strcmp(a, "--sc-arc") == 0 && i + 1 < argc) {
+                sc_arc = argv[++i];
+            } else if (strncmp(a, "--sc-arc=", 9) == 0) {
+                sc_arc = a + 9;
+            } else if ((strcmp(a, "--sc-len") == 0 || strcmp(a, "--len") == 0) && i + 1 < argc) {
+                double d = tj_parse_dur(argv[++i]);
+                if (d > 0.0) sc_len = d;
+            } else if (strncmp(a, "--sc-len=", 9) == 0) {
+                double d = tj_parse_dur(a + 9);
+                if (d > 0.0) sc_len = d;
+            } else if ((strcmp(a, "--sc-seed") == 0 || strcmp(a, "--seed") == 0) && i + 1 < argc) {
+                sc_seed = strtoull(argv[++i], NULL, 10);
+            } else if ((strcmp(a, "--sc-dense") == 0 || strcmp(a, "--dense") == 0) && i + 1 < argc) {
+                sc_dense = atoi(argv[++i]);
+            } else if ((strcmp(a, "--sc-bpm") == 0 || strcmp(a, "--bpm") == 0) && i + 1 < argc) {
+                sc_bpm = atof(argv[++i]);
+            } else if (strcmp(a, "--sc-palette") == 0 && i + 1 < argc) {
+                sc_palette = atoi(argv[++i]);
+            } else if (strcmp(a, "--sc-dir") == 0 && i + 1 < argc) {
+                sc_dir = argv[++i];
+            } else if (strcmp(a, "--sc-author") == 0 && i + 1 < argc) {
+                sc_author = argv[++i];
+            } else if (strcmp(a, "--sc-files") == 0 && i + 1 < argc) {
+                sc_files = argv[++i];
+            } else if (strcmp(a, "--sc-list") == 0 && i + 1 < argc) {
+                sc_list = argv[++i];
+            } else if (strcmp(a, "-o") == 0 && i + 1 < argc) {
+                out_arg = argv[++i];
+            } else if (strcmp(a, "-n") == 0 || strcmp(a, "--dry-run") == 0) {
+                dry_run = 1;
+            } else if (strcmp(a, "-AV") == 0 || strcmp(a, "--waveform") == 0) {
+                do_waveform = 1;
+            } else if (strcmp(a, "-A") == 0 || strcmp(a, "--audio-only") == 0) {
+                do_waveform = 0;
+            } else if (a[0] != '-' && !out_arg) {
+                out_arg = a;
+            }
+        }
+
+        char prefix[600];
+        if (out_arg && out_arg[0]) {
+            snprintf(prefix, sizeof(prefix), "%s", out_arg);
+            size_t l = strlen(prefix);
+            if (l > 4 && strcasecmp(prefix + l - 4, ".wav") == 0) prefix[l - 4] = '\0';
+        } else {
+            int mins = (int)lround(sc_len / 60.0);
+            if (mins < 1) mins = 1;
+            snprintf(prefix, sizeof(prefix), "tj_sc_%03d_%dmins", next_take(), mins);
+        }
+
+        if (sc_render_mix(sc_style, sc_seed, sc_len, sc_dense, prefix, dry_run,
+                          sc_dir, sc_author, sc_files, sc_list, sc_bpm,
+                          sc_arc, sc_palette) != 0) {
+            return 1;
+        }
+        if (!dry_run && do_waveform) {
+            char wav_in[700], mp4_out[720];
+            snprintf(wav_in, sizeof(wav_in), "%s_mix.wav", prefix);
+            snprintf(mp4_out, sizeof(mp4_out), "%s_waveform.mp4", prefix);
+            if (tj_render_waveform(wav_in, mp4_out) != 0) return 1;
+        }
+        return 0;
+    }
+
+    char edl_str[16384];
+    snprintf(edl_str, sizeof(edl_str), "%s", argv[1]);
     const char *out_file = NULL;
     int auto_name = 1;
     if (argc >= 3 && argv[2][0] != '-') {
@@ -858,6 +1105,9 @@ int main(int argc, char *argv[]) {
     char keylock_target[16] = "";
     float fade_in_default = FADE_IN_SECONDS;
     float fade_out_default = FADE_OUT_SECONDS;
+    int fade_in_set = 0, fade_out_set = 0;
+    int long_mode = 0;
+    int do_waveform = 0;
     ArcPoint arc[MAX_ARC];
     int narc = 0;
     int master_mode = 0;
@@ -887,12 +1137,22 @@ int main(int argc, char *argv[]) {
             strncpy(keylock_target, argv[i] + 10, sizeof(keylock_target) - 1);
         } else if (strcmp(argv[i], "--fade-in") == 0 && i + 1 < argc) {
             fade_in_default = atof(argv[++i]);
+            fade_in_set = 1;
         } else if (strncmp(argv[i], "--fade-in=", 10) == 0) {
             fade_in_default = atof(argv[i] + 10);
+            fade_in_set = 1;
         } else if (strcmp(argv[i], "--fade-out") == 0 && i + 1 < argc) {
             fade_out_default = atof(argv[++i]);
+            fade_out_set = 1;
         } else if (strncmp(argv[i], "--fade-out=", 11) == 0) {
             fade_out_default = atof(argv[i] + 11);
+            fade_out_set = 1;
+        } else if (strcmp(argv[i], "--long") == 0) {
+            long_mode = 1;
+        } else if (strcmp(argv[i], "-AV") == 0 || strcmp(argv[i], "--waveform") == 0) {
+            do_waveform = 1;
+        } else if (strcmp(argv[i], "-A") == 0 || strcmp(argv[i], "--audio-only") == 0) {
+            do_waveform = 0;
         } else if (strcmp(argv[i], "--arc") == 0 && i + 1 < argc) {
             narc = parse_arc(argv[++i], arc, MAX_ARC);
         } else if (strncmp(argv[i], "--arc=", 6) == 0) {
@@ -909,6 +1169,12 @@ int main(int argc, char *argv[]) {
                     i++;
                     snprintf(master_graph, sizeof(master_graph),
                              "acompressor=threshold=-12dB:ratio=2:attack=30:release=300,alimiter=limit=0.7071");
+                } else if (strcmp(argv[i + 1], "space") == 0 || strcmp(argv[i + 1], "reverb") == 0) {
+                    i++;
+                    snprintf(master_graph, sizeof(master_graph),
+                             "acompressor=threshold=-16dB:ratio=3.2:attack=18:release=220:makeup=1.4,"
+                             "aecho=0.8:0.74:55|83|127:0.28|0.20|0.14,"
+                             "stereotools=base=0.18,alimiter=limit=0.85");
                 } else if (strchr(argv[i + 1], '=') || strchr(argv[i + 1], ',')) {
                     snprintf(master_graph, sizeof(master_graph), "%s", argv[++i]);
                 }
@@ -923,10 +1189,19 @@ int main(int argc, char *argv[]) {
             } else if (strcmp(arg, "subtle") == 0) {
                 snprintf(master_graph, sizeof(master_graph),
                          "acompressor=threshold=-12dB:ratio=2:attack=30:release=300,alimiter=limit=0.7071");
+            } else if (strcmp(arg, "space") == 0 || strcmp(arg, "reverb") == 0) {
+                snprintf(master_graph, sizeof(master_graph),
+                         "acompressor=threshold=-16dB:ratio=3.2:attack=18:release=220:makeup=1.4,"
+                         "aecho=0.8:0.74:55|83|127:0.28|0.20|0.14,"
+                         "stereotools=base=0.18,alimiter=limit=0.85");
             } else {
                 snprintf(master_graph, sizeof(master_graph), "%s", arg);
             }
         }
+    }
+    if (long_mode) {
+        if (!fade_in_set) fade_in_default = 8.0f;
+        if (!fade_out_set) fade_out_default = 24.0f;
     }
 
     TrackSpec tracks[MAX_TRACKS];
@@ -1156,8 +1431,9 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "Failed to write output WAV file.\n");
     }
 
+    const char *final_audio = out_file;
+    char master_out[1024] = "";
     if (master_mode && master_graph[0]) {
-        char master_out[1024];
         snprintf(master_out, sizeof(master_out), "%s", out_file);
         size_t l = strlen(master_out);
         if (l > 4 && strcmp(master_out + l - 4, ".wav") == 0)
@@ -1165,18 +1441,26 @@ int main(int argc, char *argv[]) {
         else
             snprintf(master_out + l, sizeof(master_out) - l, "_master.wav");
         char cmd[8192];
-        snprintf(cmd, sizeof(cmd), "ffmpeg -v warning -y -i \"%s\" -af \"%s\" -c:a pcm_s16le \"%s\"",
+        snprintf(cmd, sizeof(cmd), "ffmpeg -nostdin -v warning -y -i \"%s\" -af \"%s\" -c:a pcm_s16le \"%s\"",
                  out_file, master_graph, master_out);
         if (system(cmd) == 0) {
             printf("Mastered -> %s\n", master_out);
             brickwall_limit(master_out, 0.7071f);
+            final_audio = master_out;
         } else
             fprintf(stderr, "Mastering failed (check the filter graph): %s\n", master_graph);
+    }
+
+    int wf_rc = 0;
+    if (do_waveform) {
+        char wf_out[1100];
+        tj_make_waveform_path(final_audio, wf_out, sizeof(wf_out));
+        wf_rc = tj_render_waveform(final_audio, wf_out);
     }
 
     for (int i = 0; i < track_count; i++) {
         free(track_buffers[i]);
     }
     free(out_buf);
-    return 0;
+    return wf_rc;
 }

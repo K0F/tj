@@ -2,6 +2,7 @@
 *.wav
 *.flac
 *.mp3
+*.mp4
 *.edl
 
 # Built binary

@@ -16,7 +16,12 @@ make
 ```sh
 ./tj analyze <file>...   # print BPM, key, and texture per track
 ./tj "<edl>" out.wav [--bpm [auto|<bpm>]] [--snap] [--keylock [auto|<key>]]
-    [--fade-in <s>] [--fade-out <s>] [--arc t:g,...] [--master [pop|subtle|<graph>]]
+    [--fade-in <s>] [--fade-out <s>] [--long] [--arc t:g,...]
+    [--master [pop|subtle|space|<graph>]] [-AV]
+./tj --scsynth [out.wav] [--sc-style day|storm|drift|pulse|rupture]
+    [--sc-arc arch|surge|plateau|waves|fracture] [--sc-len 15m]
+    [--sc-dense 1..6] [--sc-seed N] [-AV]
+./tj --waveform-only <audio> [out.mp4]
 ```
 
 Analysis results are cached in `~/.cache/tj/`, so repeat runs are instant.
